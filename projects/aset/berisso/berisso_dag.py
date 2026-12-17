@@ -93,7 +93,7 @@ def transform_payments(**kwargs):
     dataframe = dataframe.loc[
         dataframe["numero"].ne("")
         & dataframe["fecha_acreditacion"].notna()
-        & (dataframe["fecha_acreditacion"] <= today)
+        & (dataframe["fecha_acreditacion"] < today + pd.Timedelta(days=1))
     ]
 
     dataframe["Días transcurridos"] = (dataframe["fecha_pago"] - dataframe["created_at"]).dt.days
@@ -829,6 +829,7 @@ fetch_actividad_revisores_task >> transform_nivel5_task
 
 FALLOS_RAW = "/tmp/data/berisso/fallos.parquet"
 FALLOS_FINAL = "/tmp/data/berisso/fallos_final.parquet"
+FALLOS_ACTIVITY = "/tmp/data/berisso/fallos_activity.parquet"
 
 
 def fetch_fallos(**kwargs):
@@ -884,7 +885,7 @@ def transform_fallos(**kwargs):
     dataframe = dataframe.loc[
         dataframe["fecha_fallo"].notna()
         & dataframe["acta"].ne("")
-        & (dataframe["fecha_fallo"] <= today)
+        & (dataframe["fecha_fallo"] < today + pd.Timedelta(days=1))
     ]
     dataframe["Fecha"] = dataframe["fecha_fallo"].dt.normalize()
     dataframe["Año"] = dataframe["fecha_fallo"].dt.year.astype("int64")
@@ -908,6 +909,10 @@ def transform_fallos(**kwargs):
     dataframe["Semana"] = dataframe["fecha_fallo"].map(
         lambda fecha: 1 if fecha.day <= 7 else 2 if fecha.day <= 15 else 3 if fecha.day <= 23 else 4
     )
+    # Conservar actividad antes de deduplicar, sin duplicar importes de actas.
+    dataframe.groupby(["Fecha", "juzgado_id"], as_index=False).agg(
+        Fallos_emitidos=("acta", "count")
+    ).to_parquet(FALLOS_ACTIVITY, index=False)
     dataframe = dataframe.drop_duplicates(subset=["acta"], keep="first")
     dataframe["Modificado"] = dataframe["valor_inicial"] - dataframe["valor_actual"]
     dataframe["Reducido"] = dataframe["valor_inicial"] - dataframe["valor_actual"]
@@ -1549,6 +1554,49 @@ build_fallos_tipo_total_task = PythonOperator(
 transform_fallos_task >> build_fallos_daily_juzgado_task
 transform_fallos_task >> build_fallos_daily_tipo_task
 transform_fallos_task >> build_fallos_tipo_total_task
+
+
+
+# ---- rendimiento economico de juzgados ------------------------------------
+
+def build_juzgados_efficiency_detail(**kwargs):
+    import pandas as pd
+
+    # Misma acta unica que utiliza el tablero historico (primer registro de origen).
+    fallos = pd.read_parquet(FALLOS_FINAL)[[
+        "acta", "Fecha", "juzgado_id", "estado", "valor_inicial",
+        "valor_actual", "Modificado",
+    ]].copy()
+    fallos = fallos.loc[fallos["juzgado_id"].isin([1, 2])].copy()
+    payments = pd.read_parquet(PAYMENTS_CLEAN)
+    payments = payments.loc[payments["Fallos"].astype("string").str.strip().str.casefold().isin(["si", "sí"])].copy()
+    payments["juzgado_id"] = payments["nombre"].astype("string").str.strip().map(
+        {"Juzgado 1": 1, "Juzgado 2": 2}
+    ).astype("Int64")
+    payments = payments.loc[payments["juzgado_id"].notna(), [
+        "numero", "juzgado_id", "fecha_pago", "fecha_acreditacion", "Monto Total",
+    ]].rename(columns={"numero": "acta", "Monto Total": "Monto_pago"})
+    detail = fallos.merge(payments, on=["acta", "juzgado_id"], how="left", validate="one_to_one")
+    # Pago posterior (o del mismo dia) al fallo, acreditado a partir de ese dia.
+    valid = (
+        detail["fecha_pago"].dt.normalize().ge(detail["Fecha"])
+        & detail["fecha_acreditacion"].dt.normalize().ge(detail["Fecha"])
+    )
+    for column in ["fecha_pago", "fecha_acreditacion", "Monto_pago"]:
+        detail[column] = detail[column].where(valid)
+    detail.to_parquet("/data/berisso/juzgados_efficiency_detail.parquet", index=False)
+    pd.read_parquet(FALLOS_ACTIVITY).to_parquet(
+        "/data/berisso/juzgados_activity_daily.parquet", index=False
+    )
+
+
+build_juzgados_efficiency_task = PythonOperator(
+    task_id="build_juzgados_efficiency_detail",
+    python_callable=build_juzgados_efficiency_detail,
+    dag=berisso_dag,
+)
+transform_fallos_task >> build_juzgados_efficiency_task
+transform_payments_task >> build_juzgados_efficiency_task
 
 
 # ---- nivel 5 outputs ------------------------------------------------------

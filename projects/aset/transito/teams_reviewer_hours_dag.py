@@ -36,6 +36,11 @@ def report_reviewer_hours():
     output = data_dir / "teams_reports"
     activity, review_time, fresh = read_sources(data_dir)
     rows, ready = daily_rows(activity, review_time, target)
+    if not ready:
+        raise RuntimeError("Falta la fecha solicitada en uno de los dos parquets.")
+    if not rows:
+        log.info("No hay auditores con actividad el %s. No se envió el reporte.", target)
+        return
     payload = make_payload(rows, target)
     preview = output / f"auditores_{target.isoformat()}.json"
     write_json(preview, payload)

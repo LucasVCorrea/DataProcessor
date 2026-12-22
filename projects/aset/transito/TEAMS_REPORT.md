@@ -16,22 +16,26 @@ Lee los dos parquets finales del DAG `transito_dag`:
   Total Fiscalizadas de Tessa) por auditor y por fecha, sin filtro de municipio,
   cámara ni nivel. Se discrimina por `Tipo de Cámara`: Semaforos, Luces,
   Patentes y Otros si existiera una categoría no reconocida. La suma de estos
-  tipos coincide con el total fiscalizado.
+  tipos coincide con el total fiscalizado. Para Semaforos se muestran además
+  las sumas de `Aceptadas` y `Rechazadas`, exclusivamente de ese tipo de cámara.
 * `/data/transito/review_time_detail.parquet`: suma por auditor y fecha de
   `Total (en horas)` sin filtro de municipio, cámara ni nivel. No vuelve a limpiar
   ni deduplicar los datos procesados.
 
-Los integrantes del listado sin registros de tiempo aparecen como "Sin registro",
-no como cero horas. Los que no tengan actividad individual aparecen con cero
-fiscalizadas si el día está disponible en el parquet de actividad; si falta el día
-completo, no se publica. El mensaje no tiene métricas generales.
+Se muestran exclusivamente auditores con actividad individual (suma diaria de
+`Total` mayor que cero), incluso si trabajaron en más de un municipio.
+Los que tengan actividad pero no registros de tiempo aparecen como "Sin registro",
+no como cero horas. Si no hay actividad individual para ningún auditor o falta
+el día completo en alguna fuente, no se publica. El mensaje no tiene métricas generales.
 En cada tarjeta se muestra el nombre, el tiempo diario, la cantidad fiscalizada
-y el desglose por tipo, de mayor a menor tiempo; no se afirma que sea tiempo de
+y el desglose por tipo, en orden alfabético por nombre; no se afirma que sea tiempo de
 presencia laboral. Para evitar problemas de visualización, solo los textos
 mostrados se normalizan sin tildes; los nombres originales se usan en los cruces.
-El tiempo registrado menor se destaca en rojo (🔴), los dos siguientes en naranja
-(🟠), con desempate alfabético. Los auditores sin registro de tiempo no participan
-en ese ranking; un cero explícito sí cuenta como valor registrado. Los colores de
+Entre los auditores incluidos, el tiempo registrado menor se destaca en rojo (🔴),
+los dos siguientes en naranja (🟠), y todos los demás en verde (🟢), con desempate
+alfabético. Los auditores sin registro de tiempo no participan en ese ranking
+y conservan su etiqueta "Sin registro"; un cero explícito sí cuenta como valor
+registrado si el auditor tuvo fiscalizaciones. Los colores de
 Adaptive Cards dependen del tema de Teams; los emojis complementan la distinción.
 El listado completo se muestra dentro de Teams. Si excede el límite de tamaño,
 se envían múltiples adjuntos Adaptive Card en una sola solicitud al webhook,

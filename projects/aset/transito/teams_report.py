@@ -32,7 +32,7 @@ def daily_rows(activity, review_time, report_date: date):
     import pandas as pd
 
     required = {"Fecha", "Auditor"}
-    if not (required | {"Total", "Tipo de Cámara"}).issubset(activity.columns):
+    if not (required | {"Total", "Aceptadas", "Rechazadas", "Tipo de Cámara"}).issubset(activity.columns):
         raise ValueError("Faltan columnas en el detalle de actividad de Tessa.")
     if not (required | {"Total (en horas)"}).issubset(review_time.columns):
         raise ValueError("Faltan columnas en el detalle de horas de Tessa.")
@@ -70,32 +70,35 @@ def daily_rows(activity, review_time, report_date: date):
     # sum Total across all municipalities, types, and levels on this date.
     daily_activity = activity.loc[
         activity_dates.eq(day) & activity["Auditor"].isin(roster),
-        ["Auditor", "Total", "Tipo de Cámara"],
+        ["Auditor", "Total", "Aceptadas", "Rechazadas", "Tipo de Cámara"],
     ].copy()
-    daily_activity["Total"] = pd.to_numeric(daily_activity["Total"], errors="raise")
-    if daily_activity["Total"].dropna().map(
-        lambda count: not math.isfinite(float(count)) or count < 0 or not float(count).is_integer()
-    ).any():
-        raise ValueError("El detalle contiene cantidades fiscalizadas inválidas.")
+    for column in ("Total", "Aceptadas", "Rechazadas"):
+        daily_activity[column] = pd.to_numeric(daily_activity[column], errors="raise")
+        if daily_activity[column].isna().any() or daily_activity[column].map(
+            lambda count: not math.isfinite(float(count)) or count < 0 or not float(count).is_integer()
+        ).any():
+            raise ValueError(f"El detalle contiene cantidades inválidas en {column}.")
     fiscalized = daily_activity.groupby("Auditor", observed=True)["Total"].sum()
     daily_activity["review_type"] = daily_activity["Tipo de Cámara"].map(review_type)
     by_type = daily_activity.groupby(["Auditor", "review_type"], observed=True)["Total"].sum()
+    semaphore = daily_activity.loc[daily_activity["review_type"].eq("Semaforos")].groupby(
+        "Auditor", observed=True
+    )[["Aceptadas", "Rechazadas"]].sum()
     activity_available = bool(activity_dates.eq(day).any())
     rows = []
     for name in roster:
+        count = int(fiscalized.get(name, 0))
+        # Only reviewers who actually fiscalized on the selected day are shown.
+        if count <= 0:
+            continue
         value = totals.get(name)
         hours = None if pd.isna(value) else float(value)
-        count = int(fiscalized.get(name, 0)) if activity_available else None
-        breakdown = ({kind: int(by_type.get((name, kind), 0)) for kind in REVIEW_TYPES}
-                     if activity_available else None)
-        rows.append({"name": name, "hours": hours, "fiscalized": count, "breakdown": breakdown})
-    rows.sort(
-        key=lambda row: (
-            row["hours"] is None,
-            -(row["hours"] or 0),
-            row["name"].casefold(),
-        )
-    )
+        breakdown = {kind: int(by_type.get((name, kind), 0)) for kind in REVIEW_TYPES}
+        outcomes = {column: int(semaphore[column].get(name, 0))
+                    for column in ("Aceptadas", "Rechazadas")}
+        rows.append({"name": name, "hours": hours, "fiscalized": count,
+                     "breakdown": breakdown, "semaphore_outcomes": outcomes})
+    rows.sort(key=auditor_name_key)
     # A missing day in either source is not evidence of an absence.
     ready = bool(activity_available and time_dates.eq(day).any())
     return rows, ready
@@ -111,6 +114,12 @@ def format_hours(hours: float | None) -> str:
 def without_accents(value: str) -> str:
     """Display-safe labels, not used to join or filter auditor identities."""
     return "".join(c for c in unicodedata.normalize("NFD", value) if not unicodedata.combining(c))
+
+
+def auditor_name_key(row):
+    """Alphabetical order of the displayed names, with deterministic ties."""
+    name = row["name"]
+    return without_accents(name).casefold(), name
 
 
 def review_type(value) -> str:
@@ -139,7 +148,7 @@ def low_hours_highlights(rows):
     """Rank only recorded durations; ties are resolved by auditor name."""
     recorded = sorted(
         (row for row in rows if row["hours"] is not None),
-        key=lambda row: (row["hours"], row["name"].casefold(), row["name"]),
+        key=lambda row: (row["hours"], auditor_name_key(row)),
     )
     return {row["name"]: ("Attention" if i == 0 else "Warning")
             for i, row in enumerate(recorded[:3])}
@@ -162,8 +171,8 @@ def make_card(rows, report_date: date, part=None, highlights=None, show_link=Tru
         columns = []
         for row in rows[offset:offset + 3]:
             recorded = row["hours"] is not None
-            color = highlights.get(row["name"], "Accent" if recorded else "Default")
-            prefix = {"Attention": "🔴 ", "Warning": "🟠 "}.get(color, "")
+            color = highlights.get(row["name"], "Good")
+            prefix = {"Attention": "🔴 ", "Warning": "🟠 ", "Good": "🟢 "}[color]
             breakdown = row["breakdown"]
             detail = []
             if breakdown is not None:
@@ -174,10 +183,17 @@ def make_card(rows, report_date: date, part=None, highlights=None, show_link=Tru
                         f"{kind}: {breakdown[kind]:,}".replace(",", "."),
                         horizontalAlignment="Center", size="Small", spacing="None",
                     ))
+                    if kind == "Semaforos":
+                        for outcome in ("Aceptadas", "Rechazadas"):
+                            detail.append(text_block(
+                                f"{outcome}: {row['semaphore_outcomes'][outcome]:,}".replace(",", "."),
+                                horizontalAlignment="Center", size="Small", spacing="None",
+                                isSubtle=True,
+                            ))
             columns.append({
                 "type": "Column",
                 "width": "stretch",
-                "style": {"Attention": "attention", "Warning": "warning"}.get(color, "emphasis"),
+                "style": {"Attention": "attention", "Warning": "warning", "Good": "good"}[color],
                 "verticalContentAlignment": "Center",
                 "items": [
                     text_block(row["name"], horizontalAlignment="Center", weight="Bolder"),
@@ -216,7 +232,8 @@ def make_card(rows, report_date: date, part=None, highlights=None, show_link=Tru
 def make_payload(rows, report_date: date):
     """Keep every auditor visible and split oversized cards by complete rows."""
     if not rows:
-        raise ValueError("No hay auditores para mostrar.")
+        raise ValueError("No hay auditores con actividad en la fecha solicitada.")
+    rows = sorted(rows, key=auditor_name_key)
     highlights = low_hours_highlights(rows)
 
     def attachment(card):

@@ -1,4 +1,4 @@
-"""Build and deliver the Tessa daily review-time card from processed data."""
+"""Build and deliver Tessa's daily review-time and fiscalization cards."""
 
 from datetime import date, datetime, timedelta
 import json
@@ -11,7 +11,9 @@ from zoneinfo import ZoneInfo
 ARGENTINA = ZoneInfo("America/Argentina/Buenos_Aires")
 ACTIVITY_FILE = "activity_reviewers_detail.parquet"
 TIME_FILE = "review_time_detail.parquet"
-DASHBOARD_URL = "https://plataforma-gestionpublica.com/tessa/"
+# Teams has a per-message size limit. Leave room for the Workflow envelope
+# and split only if required; the template posts every attachment separately.
+MAX_CARD_BYTES = 22 * 1024
 
 
 def previous_weekday(day: date) -> date:
@@ -27,7 +29,7 @@ def daily_rows(activity, review_time, report_date: date):
     import pandas as pd
 
     required = {"Fecha", "Auditor"}
-    if not required.issubset(activity.columns):
+    if not (required | {"Total"}).issubset(activity.columns):
         raise ValueError("Faltan columnas en el detalle de actividad de Tessa.")
     if not (required | {"Total (en horas)"}).issubset(review_time.columns):
         raise ValueError("Faltan columnas en el detalle de horas de Tessa.")
@@ -60,11 +62,26 @@ def daily_rows(activity, review_time, report_date: date):
         raise ValueError("El detalle contiene horas inválidas para el día solicitado.")
 
     totals = daily.groupby("Auditor", observed=True)["Total (en horas)"].sum(min_count=1)
+
+    # Same "Total Fiscalizadas" metric as the Tessa Auditores screen:
+    # sum Total across all municipalities, types, and levels on this date.
+    daily_activity = activity.loc[
+        activity_dates.eq(day) & activity["Auditor"].isin(roster),
+        ["Auditor", "Total"],
+    ].copy()
+    daily_activity["Total"] = pd.to_numeric(daily_activity["Total"], errors="raise")
+    if daily_activity["Total"].dropna().map(
+        lambda count: not math.isfinite(float(count)) or count < 0
+    ).any():
+        raise ValueError("El detalle contiene cantidades fiscalizadas inválidas.")
+    fiscalized = daily_activity.groupby("Auditor", observed=True)["Total"].sum()
+    activity_available = bool(activity_dates.eq(day).any())
     rows = []
     for name in roster:
         value = totals.get(name)
         hours = None if pd.isna(value) else float(value)
-        rows.append({"name": name, "hours": hours})
+        count = int(fiscalized.get(name, 0)) if activity_available else None
+        rows.append({"name": name, "hours": hours, "fiscalized": count})
     rows.sort(
         key=lambda row: (
             row["hours"] is None,
@@ -73,7 +90,7 @@ def daily_rows(activity, review_time, report_date: date):
         )
     )
     # A missing day in either source is not evidence of an absence.
-    ready = bool(activity_dates.eq(day).any() and time_dates.eq(day).any())
+    ready = bool(activity_available and time_dates.eq(day).any())
     return rows, ready
 
 
@@ -88,13 +105,19 @@ def text_block(value: str, **options):
     return {"type": "TextBlock", "text": value, "wrap": True, **options}
 
 
-def make_payload(rows, report_date: date, dashboard_url=DASHBOARD_URL):
-    """Teams Workflows incoming-webhook Adaptive Card envelope (v1.2)."""
+def format_count(count: int | None) -> str:
+    if count is None:
+        return "Sin registro de actividad"
+    return f"{count:,}".replace(",", ".") + " fiscalizadas"
+
+
+def make_card(rows, report_date: date, part=None):
+    """Render three auditors per row with no external link or team totals."""
     body = [
         text_block("TESSA | Fiscalización", size="Large", weight="Bolder", color="Accent"),
-        text_block("Horas trabajadas por auditor", size="Medium", weight="Bolder"),
+        text_block("Actividad por auditor", size="Medium", weight="Bolder"),
         text_block(
-            f"Actividad del {report_date:%d/%m/%Y} · Tiempo de revisión",
+            f"Día {report_date:%d/%m/%Y}" + (f" · Parte {part[0]}/{part[1]}" if part else ""),
             isSubtle=True,
             spacing="Small",
         ),
@@ -109,7 +132,6 @@ def make_payload(rows, report_date: date, dashboard_url=DASHBOARD_URL):
                 "style": "emphasis",
                 "verticalContentAlignment": "Center",
                 "items": [
-                    text_block("👤", horizontalAlignment="Center", size="Large"),
                     text_block(row["name"], horizontalAlignment="Center", weight="Bolder"),
                     text_block(
                         format_hours(row["hours"]),
@@ -119,26 +141,62 @@ def make_payload(rows, report_date: date, dashboard_url=DASHBOARD_URL):
                         color="Accent" if recorded else "Default",
                         isSubtle=not recorded,
                     ),
+                    text_block(
+                        format_count(row["fiscalized"]),
+                        horizontalAlignment="Center",
+                        spacing="Small",
+                        weight="Bolder",
+                    ),
                 ],
             })
         # Preserve card widths when the final row has fewer than three auditors.
         columns.extend({"type": "Column", "width": "stretch", "items": []}
                        for _ in range(3 - len(columns)))
         body.append({"type": "ColumnSet", "columns": columns, "spacing": "Medium"})
-    card = {
+    return {
         "$schema": "http://adaptivecards.io/schemas/adaptive-card.json",
         "type": "AdaptiveCard",
         "version": "1.2",
         "body": body,
-        "actions": [{"type": "Action.OpenUrl", "title": "Consultar Tessa", "url": dashboard_url}],
     }
-    return {
-        "type": "message",
-        "attachments": [{
+
+
+def make_payload(rows, report_date: date):
+    """Keep every auditor visible and split oversized cards by complete rows."""
+    if not rows:
+        raise ValueError("No hay auditores para mostrar.")
+
+    def attachment(card):
+        return {
             "contentType": "application/vnd.microsoft.card.adaptive",
             "contentUrl": None,
             "content": card,
-        }],
+        }
+
+    def fits(candidate):
+        # Reserve space for the final part label; count escaped JSON bytes.
+        card = make_card(candidate, report_date, part=(9999, 9999))
+        return len(json.dumps(attachment(card), ensure_ascii=True).encode()) <= MAX_CARD_BYTES
+
+    pages = []
+    page = []
+    for offset in range(0, len(rows), 3):
+        group = rows[offset:offset + 3]
+        if not fits(page + group):
+            if not page or not fits(group):
+                raise ValueError("Una fila de auditores supera el tamaño de tarjeta permitido.")
+            pages.append(page)
+            page = []
+        page.extend(group)
+    if page:
+        pages.append(page)
+
+    return {
+        "type": "message",
+        "attachments": [
+            attachment(make_card(page, report_date, (index, len(pages)) if len(pages) > 1 else None))
+            for index, page in enumerate(pages, 1)
+        ],
     }
 
 
@@ -197,3 +255,38 @@ def post_once(webhook_url: str, payload, marker: Path):
             f"Workflows devolvió HTTP {response.status_code}. Revisar el intento."
         )
     write_json(marker, {"status": "accepted", "at": attempt, "http": response.status_code})
+
+
+def main():
+    """Generate the real-data payload without posting anything to Teams."""
+    import argparse
+    import sys
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--data-dir", type=Path, default=Path("/data/transito"))
+    parser.add_argument("--report-date", type=date.fromisoformat)
+    parser.add_argument("--output", type=Path, help="Write the JSON payload to a file.")
+    parser.add_argument("--allow-stale", action="store_true", help="Historical previews only.")
+    args = parser.parse_args()
+    today = datetime.now(ARGENTINA).date()
+    target = args.report_date or previous_weekday(today)
+    if target >= today:
+        parser.error("El reporte debe corresponder a un día anterior.")
+    activity, review_time, fresh = read_sources(args.data_dir)
+    rows, ready = daily_rows(activity, review_time, target)
+    if not ready:
+        parser.error("Falta la fecha solicitada en uno de los dos parquets.")
+    if not fresh and not args.allow_stale:
+        parser.error("Los parquets tienen más de tres horas; actualizar transito_dag primero.")
+    if not fresh:
+        print("Aviso: datos históricos/desactualizados; solo vista previa.", file=sys.stderr)
+    payload = make_payload(rows, target)
+    if args.output:
+        write_json(args.output, payload)
+    else:
+        # ASCII escaping prevents PowerShell/console encoding issues on Windows.
+        print(json.dumps(payload, ensure_ascii=True))
+
+
+if __name__ == "__main__":
+    main()

@@ -12,15 +12,22 @@ Lee los dos parquets finales del DAG `transito_dag`:
 
 * `/data/transito/activity_reviewers_detail.parquet`: auditores presentes en el
   selector de Tessa para el año y mes de la fecha reportada; ya contiene el filtro
-  UNLaM aplicado por DataProcessor.
+  UNLaM aplicado por DataProcessor. También se suma `Total` (la métrica
+  Total Fiscalizadas de Tessa) por auditor y por fecha, sin filtro de municipio,
+  cámara ni nivel.
 * `/data/transito/review_time_detail.parquet`: suma por auditor y fecha de
   `Total (en horas)` sin filtro de municipio, cámara ni nivel. No vuelve a limpiar
   ni deduplicar los datos procesados.
 
 Los integrantes del listado sin registros de tiempo aparecen como "Sin registro",
-no como cero horas. El mensaje no tiene métricas generales. En cada tarjeta se
-muestra el nombre y el tiempo diario, de mayor a menor; no se afirma que sea tiempo
-de presencia laboral.
+no como cero horas. Los que no tengan actividad individual aparecen con cero
+fiscalizadas si el día está disponible en el parquet de actividad; si falta el día
+completo, no se publica. El mensaje no tiene métricas generales ni enlaces a Tessa.
+En cada tarjeta se muestra el nombre, el tiempo diario y la cantidad fiscalizada,
+de mayor a menor tiempo; no se afirma que sea tiempo de presencia laboral.
+El listado completo se muestra dentro de Teams. Si excede el límite de tamaño,
+se envían múltiples adjuntos Adaptive Card en una sola solicitud al webhook,
+que la plantilla For each publica por separado, sin truncar auditores.
 
 ## Probar antes de habilitar
 
@@ -42,6 +49,19 @@ Para un despliegue donde el directorio es distinto, configurar
 `tessa_report_data_dir` con la ruta donde el worker lee los mismos parquets.
 No se ha implementado una descarga nueva desde S3; si los parquets solo existen en
 S3, primero hay que asegurar que estén disponibles en el worker.
+
+### Vista previa directa, sin el DAG de Teams
+
+Dentro de un worker con los parquets actualizados, ejecutar:
+
+```bash
+python teams_report.py --report-date 2026-12-21 --output /tmp/tessa_teams_preview.json
+```
+
+Sin `--report-date` toma el día hábil anterior automáticamente. Sin `--output`
+emite el JSON por stdout. La vista previa no realiza solicitudes HTTP.
+Para una revisión histórica explícita se puede usar `--allow-stale` (solo vista
+previa); no omite la comprobación de que la fecha exista en ambas fuentes.
 
 ## Conexión y envío
 

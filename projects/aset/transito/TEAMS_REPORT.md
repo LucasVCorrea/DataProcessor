@@ -14,7 +14,9 @@ Lee los dos parquets finales del DAG `transito_dag`:
   selector de Tessa para el año y mes de la fecha reportada; ya contiene el filtro
   UNLaM aplicado por DataProcessor. También se suma `Total` (la métrica
   Total Fiscalizadas de Tessa) por auditor y por fecha, sin filtro de municipio,
-  cámara ni nivel.
+  cámara ni nivel. Se discrimina por `Tipo de Cámara`: Semaforos, Luces,
+  Patentes y Otros si existiera una categoría no reconocida. La suma de estos
+  tipos coincide con el total fiscalizado.
 * `/data/transito/review_time_detail.parquet`: suma por auditor y fecha de
   `Total (en horas)` sin filtro de municipio, cámara ni nivel. No vuelve a limpiar
   ni deduplicar los datos procesados.
@@ -22,12 +24,20 @@ Lee los dos parquets finales del DAG `transito_dag`:
 Los integrantes del listado sin registros de tiempo aparecen como "Sin registro",
 no como cero horas. Los que no tengan actividad individual aparecen con cero
 fiscalizadas si el día está disponible en el parquet de actividad; si falta el día
-completo, no se publica. El mensaje no tiene métricas generales ni enlaces a Tessa.
-En cada tarjeta se muestra el nombre, el tiempo diario y la cantidad fiscalizada,
-de mayor a menor tiempo; no se afirma que sea tiempo de presencia laboral.
+completo, no se publica. El mensaje no tiene métricas generales.
+En cada tarjeta se muestra el nombre, el tiempo diario, la cantidad fiscalizada
+y el desglose por tipo, de mayor a menor tiempo; no se afirma que sea tiempo de
+presencia laboral. Para evitar problemas de visualización, solo los textos
+mostrados se normalizan sin tildes; los nombres originales se usan en los cruces.
+El tiempo registrado menor se destaca en rojo (🔴), los dos siguientes en naranja
+(🟠), con desempate alfabético. Los auditores sin registro de tiempo no participan
+en ese ranking; un cero explícito sí cuenta como valor registrado. Los colores de
+Adaptive Cards dependen del tema de Teams; los emojis complementan la distinción.
 El listado completo se muestra dentro de Teams. Si excede el límite de tamaño,
 se envían múltiples adjuntos Adaptive Card en una sola solicitud al webhook,
-que la plantilla For each publica por separado, sin truncar auditores.
+que la plantilla For each publica por separado, sin truncar auditores. El botón
+Consultar Tessa aparece al final de la última tarjeta; el ranking se determina
+globalmente, antes de dividir en tarjetas.
 
 ## Probar antes de habilitar
 

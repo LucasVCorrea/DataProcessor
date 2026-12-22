@@ -5,12 +5,15 @@ import json
 import math
 from pathlib import Path
 from time import time
+import unicodedata
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
 ARGENTINA = ZoneInfo("America/Argentina/Buenos_Aires")
 ACTIVITY_FILE = "activity_reviewers_detail.parquet"
 TIME_FILE = "review_time_detail.parquet"
+DASHBOARD_URL = "https://plataforma-gestionpublica.com/tessa/"
+REVIEW_TYPES = ("Semaforos", "Luces", "Patentes", "Otros")
 # Teams has a per-message size limit. Leave room for the Workflow envelope
 # and split only if required; the template posts every attachment separately.
 MAX_CARD_BYTES = 22 * 1024
@@ -29,7 +32,7 @@ def daily_rows(activity, review_time, report_date: date):
     import pandas as pd
 
     required = {"Fecha", "Auditor"}
-    if not (required | {"Total"}).issubset(activity.columns):
+    if not (required | {"Total", "Tipo de Cámara"}).issubset(activity.columns):
         raise ValueError("Faltan columnas en el detalle de actividad de Tessa.")
     if not (required | {"Total (en horas)"}).issubset(review_time.columns):
         raise ValueError("Faltan columnas en el detalle de horas de Tessa.")
@@ -67,21 +70,25 @@ def daily_rows(activity, review_time, report_date: date):
     # sum Total across all municipalities, types, and levels on this date.
     daily_activity = activity.loc[
         activity_dates.eq(day) & activity["Auditor"].isin(roster),
-        ["Auditor", "Total"],
+        ["Auditor", "Total", "Tipo de Cámara"],
     ].copy()
     daily_activity["Total"] = pd.to_numeric(daily_activity["Total"], errors="raise")
     if daily_activity["Total"].dropna().map(
-        lambda count: not math.isfinite(float(count)) or count < 0
+        lambda count: not math.isfinite(float(count)) or count < 0 or not float(count).is_integer()
     ).any():
         raise ValueError("El detalle contiene cantidades fiscalizadas inválidas.")
     fiscalized = daily_activity.groupby("Auditor", observed=True)["Total"].sum()
+    daily_activity["review_type"] = daily_activity["Tipo de Cámara"].map(review_type)
+    by_type = daily_activity.groupby(["Auditor", "review_type"], observed=True)["Total"].sum()
     activity_available = bool(activity_dates.eq(day).any())
     rows = []
     for name in roster:
         value = totals.get(name)
         hours = None if pd.isna(value) else float(value)
         count = int(fiscalized.get(name, 0)) if activity_available else None
-        rows.append({"name": name, "hours": hours, "fiscalized": count})
+        breakdown = ({kind: int(by_type.get((name, kind), 0)) for kind in REVIEW_TYPES}
+                     if activity_available else None)
+        rows.append({"name": name, "hours": hours, "fiscalized": count, "breakdown": breakdown})
     rows.sort(
         key=lambda row: (
             row["hours"] is None,
@@ -101,8 +108,25 @@ def format_hours(hours: float | None) -> str:
     return f"{h}h {m:02d}m"
 
 
+def without_accents(value: str) -> str:
+    """Display-safe labels, not used to join or filter auditor identities."""
+    return "".join(c for c in unicodedata.normalize("NFD", value) if not unicodedata.combining(c))
+
+
+def review_type(value) -> str:
+    return {
+        "semaforo": "Semaforos",
+        "semaforos": "Semaforos",
+        "semaforo rojo": "Semaforos",
+        "luces": "Luces",
+        "luces bajas": "Luces",
+        "buscador de patentes": "Patentes",
+        "patentes": "Patentes",
+    }.get(without_accents(str(value)).strip().casefold(), "Otros")
+
+
 def text_block(value: str, **options):
-    return {"type": "TextBlock", "text": value, "wrap": True, **options}
+    return {"type": "TextBlock", "text": without_accents(value), "wrap": True, **options}
 
 
 def format_count(count: int | None) -> str:
@@ -111,13 +135,25 @@ def format_count(count: int | None) -> str:
     return f"{count:,}".replace(",", ".") + " fiscalizadas"
 
 
-def make_card(rows, report_date: date, part=None):
-    """Render three auditors per row with no external link or team totals."""
+def low_hours_highlights(rows):
+    """Rank only recorded durations; ties are resolved by auditor name."""
+    recorded = sorted(
+        (row for row in rows if row["hours"] is not None),
+        key=lambda row: (row["hours"], row["name"].casefold(), row["name"]),
+    )
+    return {row["name"]: ("Attention" if i == 0 else "Warning")
+            for i, row in enumerate(recorded[:3])}
+
+
+def make_card(rows, report_date: date, part=None, highlights=None, show_link=True):
+    """Render three individual auditor cards per row, without team totals."""
+    if highlights is None:
+        highlights = low_hours_highlights(rows)
     body = [
-        text_block("TESSA | Fiscalización", size="Large", weight="Bolder", color="Accent"),
+        text_block("TESSA | Fiscalizacion", size="Large", weight="Bolder", color="Accent"),
         text_block("Actividad por auditor", size="Medium", weight="Bolder"),
         text_block(
-            f"Día {report_date:%d/%m/%Y}" + (f" · Parte {part[0]}/{part[1]}" if part else ""),
+            f"Dia {report_date:%d/%m/%Y}" + (f" - Parte {part[0]}/{part[1]}" if part else ""),
             isSubtle=True,
             spacing="Small",
         ),
@@ -126,19 +162,31 @@ def make_card(rows, report_date: date, part=None):
         columns = []
         for row in rows[offset:offset + 3]:
             recorded = row["hours"] is not None
+            color = highlights.get(row["name"], "Accent" if recorded else "Default")
+            prefix = {"Attention": "🔴 ", "Warning": "🟠 "}.get(color, "")
+            breakdown = row["breakdown"]
+            detail = []
+            if breakdown is not None:
+                for kind in REVIEW_TYPES:
+                    if kind == "Otros" and not breakdown[kind]:
+                        continue
+                    detail.append(text_block(
+                        f"{kind}: {breakdown[kind]:,}".replace(",", "."),
+                        horizontalAlignment="Center", size="Small", spacing="None",
+                    ))
             columns.append({
                 "type": "Column",
                 "width": "stretch",
-                "style": "emphasis",
+                "style": {"Attention": "attention", "Warning": "warning"}.get(color, "emphasis"),
                 "verticalContentAlignment": "Center",
                 "items": [
                     text_block(row["name"], horizontalAlignment="Center", weight="Bolder"),
                     text_block(
-                        format_hours(row["hours"]),
+                        prefix + format_hours(row["hours"]),
                         horizontalAlignment="Center",
                         weight="Bolder",
                         size="Medium",
-                        color="Accent" if recorded else "Default",
+                        color=color,
                         isSubtle=not recorded,
                     ),
                     text_block(
@@ -147,24 +195,29 @@ def make_card(rows, report_date: date, part=None):
                         spacing="Small",
                         weight="Bolder",
                     ),
+                    *detail,
                 ],
             })
         # Preserve card widths when the final row has fewer than three auditors.
         columns.extend({"type": "Column", "width": "stretch", "items": []}
                        for _ in range(3 - len(columns)))
         body.append({"type": "ColumnSet", "columns": columns, "spacing": "Medium"})
-    return {
+    card = {
         "$schema": "http://adaptivecards.io/schemas/adaptive-card.json",
         "type": "AdaptiveCard",
         "version": "1.2",
         "body": body,
     }
+    if show_link:
+        card["actions"] = [{"type": "Action.OpenUrl", "title": "Consultar Tessa", "url": DASHBOARD_URL}]
+    return card
 
 
 def make_payload(rows, report_date: date):
     """Keep every auditor visible and split oversized cards by complete rows."""
     if not rows:
         raise ValueError("No hay auditores para mostrar.")
+    highlights = low_hours_highlights(rows)
 
     def attachment(card):
         return {
@@ -175,7 +228,7 @@ def make_payload(rows, report_date: date):
 
     def fits(candidate):
         # Reserve space for the final part label; count escaped JSON bytes.
-        card = make_card(candidate, report_date, part=(9999, 9999))
+        card = make_card(candidate, report_date, part=(9999, 9999), highlights=highlights)
         return len(json.dumps(attachment(card), ensure_ascii=True).encode()) <= MAX_CARD_BYTES
 
     pages = []
@@ -194,7 +247,10 @@ def make_payload(rows, report_date: date):
     return {
         "type": "message",
         "attachments": [
-            attachment(make_card(page, report_date, (index, len(pages)) if len(pages) > 1 else None))
+            attachment(make_card(
+                page, report_date, (index, len(pages)) if len(pages) > 1 else None,
+                highlights=highlights, show_link=index == len(pages),
+            ))
             for index, page in enumerate(pages, 1)
         ],
     }
@@ -219,7 +275,7 @@ def read_sources(data_dir: Path, max_age_seconds: int = 3 * 3600):
 def write_json(path: Path, data):
     path.parent.mkdir(parents=True, exist_ok=True)
     temp = path.with_suffix(path.suffix + ".tmp")
-    temp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    temp.write_text(json.dumps(data, ensure_ascii=True, indent=2), encoding="utf-8")
     temp.replace(path)
 
 

@@ -11,8 +11,9 @@ import tempfile
 import pandas as pd
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "projects/aset/transito"))
-from teams_report import (MAX_CARD_BYTES, daily_rows, format_count, format_hours,
-                          make_payload, post_once, previous_weekday)
+from teams_report import (MAX_CARD_BYTES, REVIEW_TYPES, daily_rows, format_count,
+                          format_hours, low_hours_highlights, make_payload,
+                          post_once, previous_weekday, without_accents)
 
 
 class TeamsReportTest(unittest.TestCase):
@@ -23,6 +24,7 @@ class TeamsReportTest(unittest.TestCase):
                                       "2026-12-01", "2026-11-21", "2025-12-21"]),
             "Auditor": ["Ana", "Ana", "Beto", "Carla", "Dario", "Otro mes", "Otro año"],
             "Municipio": ["Berisso", "Lanus", "Ezeiza", "Berisso", "Lanus", "Ezeiza", "Berisso"],
+            "Tipo de Cámara": ["Semáforo", "Luces", "Buscador de patentes", "Semáforo", "Luces", "Semáforo", "Semáforo"],
             "Total": [1000, 345, 0, 999, 77, 9999, 9999],
         })
         self.time = pd.DataFrame({
@@ -40,12 +42,19 @@ class TeamsReportTest(unittest.TestCase):
     def test_exact_roster_and_all_municipalities(self):
         rows, ready = daily_rows(self.activity, self.time, self.day)
         self.assertTrue(ready)
-        self.assertEqual(rows, [
-            {"name": "Ana", "hours": 3.75, "fiscalized": 1345},
-            {"name": "Carla", "hours": 2.0, "fiscalized": 0},
-            {"name": "Beto", "hours": 0.0, "fiscalized": 0},
-            {"name": "Dario", "hours": None, "fiscalized": 0},
-        ])
+        self.assertEqual([(r["name"], r["hours"], r["fiscalized"]) for r in rows],
+                         [("Ana", 3.75, 1345), ("Carla", 2.0, 0),
+                          ("Beto", 0.0, 0), ("Dario", None, 0)])
+        self.assertEqual(rows[0]["breakdown"], {"Semaforos": 1000, "Luces": 345, "Patentes": 0, "Otros": 0})
+        for row in rows:
+            self.assertEqual(sum(row["breakdown"].values()), row["fiscalized"])
+
+    def test_unknown_type_preserves_total(self):
+        activity = self.activity.copy()
+        activity.loc[0, "Tipo de Cámara"] = "Nuevo tipo"
+        rows, _ = daily_rows(activity, self.time, self.day)
+        self.assertEqual(rows[0]["breakdown"]["Otros"], 1000)
+        self.assertEqual(sum(rows[0]["breakdown"].values()), 1345)
 
     def test_unavailable_day_is_not_ready(self):
         _, ready = daily_rows(self.activity, self.time, date(2026, 12, 1))
@@ -68,30 +77,55 @@ class TeamsReportTest(unittest.TestCase):
         groups = [section for section in card["body"] if section["type"] == "ColumnSet"]
         self.assertEqual([len(g["columns"]) for g in groups], [3, 3])
         self.assertEqual(
-            groups[0]["columns"][0]["items"][1]["text"], "3h 45m"
+            groups[0]["columns"][0]["items"][1]["text"], "🟠 3h 45m"
         )
         self.assertEqual(groups[0]["columns"][0]["items"][2]["text"], "1.345 fiscalizadas")
+        self.assertEqual(groups[0]["columns"][0]["items"][3]["text"], "Semaforos: 1.000")
+        self.assertEqual(groups[0]["columns"][0]["items"][4]["text"], "Luces: 345")
+        self.assertEqual(groups[0]["columns"][0]["items"][5]["text"], "Patentes: 0")
         self.assertEqual(groups[1]["columns"][0]["items"][1]["text"], "Sin registro")
-        self.assertNotIn("actions", card)
+        self.assertEqual(card["actions"][0]["title"], "Consultar Tessa")
         self.assertFalse(any(x in str(card) for x in ["Promedio", "Total del equipo"]))
 
+    def test_rank_and_accents(self):
+        breakdown = dict.fromkeys(REVIEW_TYPES, 0)
+        rows = [{"name": name, "hours": hours, "fiscalized": 0, "breakdown": breakdown}
+                for name, hours in [("José Álvarez", 5), ("Beatriz", 4), ("César", 2),
+                                    ("Dario", 1), ("Elena", 1), ("Fabián", None)]]
+        self.assertEqual(low_hours_highlights(rows), {"Dario": "Attention", "Elena": "Warning", "César": "Warning"})
+        card = make_payload(rows, self.day)["attachments"][0]["content"]
+        columns = [col for section in card["body"] if section["type"] == "ColumnSet" for col in section["columns"]]
+        self.assertEqual(columns[0]["items"][0]["text"], "Jose Alvarez")
+        self.assertEqual(columns[3]["items"][1]["color"], "Attention")
+        self.assertEqual(columns[3]["items"][1]["text"], "🔴 1h 00m")
+        self.assertEqual(columns[4]["items"][1]["color"], "Warning")
+        self.assertEqual(columns[5]["items"][1]["color"], "Default")
+        self.assertEqual(without_accents("ÁÉÍÓÚñ"), "AEIOUn")
+
     def test_large_roster_keeps_every_auditor(self):
-        rows = [{"name": f"Auditor de prueba {i:03}", "hours": 4.5, "fiscalized": 1234}
+        rows = [{"name": f"Auditor de prueba {i:03}", "hours": 4.5, "fiscalized": 1234,
+                 "breakdown": {"Semaforos": 1000, "Luces": 200, "Patentes": 34, "Otros": 0}}
                 for i in range(100)]
         payload = make_payload(rows, self.day)
         self.assertGreater(len(payload["attachments"]), 1)
         displayed = []
-        for attachment in payload["attachments"]:
+        colors = []
+        for i, attachment in enumerate(payload["attachments"]):
+            self.assertEqual("actions" in attachment["content"], i == len(payload["attachments"]) - 1)
             self.assertLessEqual(len(json.dumps(attachment, ensure_ascii=True).encode()), MAX_CARD_BYTES)
             for section in attachment["content"]["body"]:
                 if section["type"] == "ColumnSet":
                     displayed.extend(col["items"][0]["text"] for col in section["columns"] if col["items"])
+                    colors.extend(col["items"][1]["color"] for col in section["columns"] if col["items"])
         self.assertEqual(displayed, [row["name"] for row in rows])
+        self.assertEqual(colors.count("Attention"), 1)
+        self.assertEqual(colors.count("Warning"), 2)
 
     def test_missing_activity_is_not_zero(self):
         rows, ready = daily_rows(self.activity, self.time, date(2026, 12, 2))
         self.assertFalse(ready)
         self.assertTrue(all(row["fiscalized"] is None for row in rows))
+        self.assertTrue(all(row["breakdown"] is None for row in rows))
 
     def test_send_marker_prevents_duplicate(self):
         class RequestException(Exception):

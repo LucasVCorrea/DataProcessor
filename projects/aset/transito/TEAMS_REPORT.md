@@ -1,0 +1,94 @@
+# Reporte diario de horas de Tessa en Microsoft Teams
+
+El DAG `tessa_teams_daily_report` se programa de lunes a viernes a las 11:00
+(huso America/Argentina/Buenos_Aires), sin catchup y pausado al crearse.
+Los lunes se consulta el viernes anterior; los demás días, el día calendario
+anterior. Esta primera versión considera días hábiles de lunes a viernes,
+sin calendario de feriados.
+
+## Datos y criterio
+
+Lee los dos parquets finales del DAG `transito_dag`:
+
+* `/data/transito/activity_reviewers_detail.parquet`: auditores presentes en el
+  selector de Tessa para el año y mes de la fecha reportada; ya contiene el filtro
+  UNLaM aplicado por DataProcessor.
+* `/data/transito/review_time_detail.parquet`: suma por auditor y fecha de
+  `Total (en horas)` sin filtro de municipio, cámara ni nivel. No vuelve a limpiar
+  ni deduplicar los datos procesados.
+
+Los integrantes del listado sin registros de tiempo aparecen como "Sin registro",
+no como cero horas. El mensaje no tiene métricas generales. En cada tarjeta se
+muestra el nombre y el tiempo diario, de mayor a menor; no se afirma que sea tiempo
+de presencia laboral.
+
+## Probar antes de habilitar
+
+1. Instalar ambos archivos Python en el mismo lugar que `transito_dag.py`.
+   El directorio de DAGs debe contener `aset/transito/`, como en el despliegue
+   habitual de DataProcessor. El worker debe poder leer los dos parquets.
+2. Verificar que Airflow muestre el nuevo DAG y que no haya errores de importación.
+   Está pausado de forma predeterminada.
+3. En Airflow, ejecutar el DAG manualmente con una configuración como
+   `{"report_date": "2026-12-21"}` (elegir una fecha disponible). Sin configuración,
+   elige el día hábil anterior. Mantener deshabilitado el envío.
+4. Inspeccionar el archivo de vista previa que deja el worker en
+   `/data/transito/teams_reports/auditores_YYYY-MM-DD.json`. Es el payload de una
+   Adaptive Card para Teams. El log solo informa su ubicación y la cantidad de
+   auditores. Comparar los valores con el heatmap de Tessa.
+
+Los datos locales deben actualizarse vía el pipeline antes del reporte.
+Para un despliegue donde el directorio es distinto, configurar
+`tessa_report_data_dir` con la ruta donde el worker lee los mismos parquets.
+No se ha implementado una descarga nueva desde S3; si los parquets solo existen en
+S3, primero hay que asegurar que estén disponibles en el worker.
+
+## Conexión y envío
+
+1. En el canal de Microsoft Teams, abrir **Workflows** (Flujos de trabajo) e
+   iniciar un flujo desde una plantilla de webhook para publicar en un canal.
+   El trigger debe aceptar la solicitud HTTP de DataProcessor. La acción debe
+   publicar la Adaptive Card en el equipo/canal elegidos.
+2. Copiar la URL de Workflows en un almacén seguro (por ejemplo una Variable de
+   Airflow). No guardar esa URL en Git, ni ponerla en comandos ni capturas.
+3. Configurar las Variables de Airflow:
+
+   | Variable | Valor |
+   |---|---|
+   | `tessa_teams_webhook_secret` | URL secreta del webhook de Workflows |
+   | `tessa_teams_send_enabled` | `false` mientras se prueba; `true` al activar |
+   | `tessa_report_data_dir` | Opcional; por defecto `/data/transito` |
+
+4. Hacer una prueba de envío controlada (en un canal de prueba si es posible),
+   con envío habilitado y configuración de ejecución manual
+   `{"publish": true}`. Solo permite el día hábil anterior y no publica los fines
+   de semana. Comprobar tanto la ejecución de Workflows como la tarjeta en Teams.
+5. Despausar el DAG para activar el calendario normal una vez verificado.
+
+Un envío no se habilita por despausar el DAG solamente: además necesita la
+variable booleana y la URL secreta. Las ejecuciones manuales son vistas previas
+salvo que incluyan explícitamente `"publish": true`.
+
+## Controles
+
+No se publican datos si falta la fecha objetivo en cualquiera de los dos parquets
+o si su última modificación tiene más de 3 horas. Esto evita reportar como
+ausencias retrasos o fallas del pipeline. Los reportes pasados siguen disponibles
+en modo vista previa.
+
+Se utiliza un marcador por fecha en `teams_reports` para evitar envíos repetidos;
+no se vuelve a intentar automáticamente si hay una respuesta ambigua, un timeout o
+un error HTTP. Consultar el historial del flujo y el canal antes de retirar un
+marcador para autorizar otro intento. Mantener el directorio en almacenamiento
+persistente y compartido por el worker. Una respuesta HTTP 2xx implica que
+Workflows aceptó la solicitud, no confirma que el mensaje ya apareció en Teams.
+
+## Pruebas
+
+Desde la raíz, con pandas instalado:
+
+```bash
+python -m unittest discover -s tests -p test_teams_report.py -v
+```
+
+Las pruebas de envío usan un cliente HTTP simulado; no requieren una URL real.

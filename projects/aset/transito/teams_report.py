@@ -1,0 +1,199 @@
+"""Build and deliver the Tessa daily review-time card from processed data."""
+
+from datetime import date, datetime, timedelta
+import json
+import math
+from pathlib import Path
+from time import time
+from urllib.parse import urlsplit
+from zoneinfo import ZoneInfo
+
+ARGENTINA = ZoneInfo("America/Argentina/Buenos_Aires")
+ACTIVITY_FILE = "activity_reviewers_detail.parquet"
+TIME_FILE = "review_time_detail.parquet"
+DASHBOARD_URL = "https://plataforma-gestionpublica.com/tessa/"
+
+
+def previous_weekday(day: date) -> date:
+    """Previous Monday–Friday date; Mondays report Friday."""
+    day -= timedelta(days=1)
+    while day.weekday() >= 5:
+        day -= timedelta(days=1)
+    return day
+
+
+def daily_rows(activity, review_time, report_date: date):
+    """Mirror Tessa's monthly auditor selector and daily heatmap aggregation."""
+    import pandas as pd
+
+    required = {"Fecha", "Auditor"}
+    if not required.issubset(activity.columns):
+        raise ValueError("Faltan columnas en el detalle de actividad de Tessa.")
+    if not (required | {"Total (en horas)"}).issubset(review_time.columns):
+        raise ValueError("Faltan columnas en el detalle de horas de Tessa.")
+
+    day = pd.Timestamp(report_date)
+    activity_dates = pd.to_datetime(activity["Fecha"], errors="raise").dt.normalize()
+    time_dates = pd.to_datetime(review_time["Fecha"], errors="raise").dt.normalize()
+
+    # The Auditores screen populates its selector from the selected year/month
+    # of activity_reviewers_detail (already filtered to UNLaM in the ETL).
+    month = activity.loc[
+        (activity_dates.dt.year == day.year) & (activity_dates.dt.month == day.month),
+        "Auditor",
+    ]
+    roster = sorted({str(name) for name in month.dropna().unique() if str(name).strip()})
+    if not roster:
+        raise ValueError("No hay auditores de Tessa para el mes del reporte.")
+
+    # Deliberately do not filter by Municipio, camera type or review level.
+    daily = review_time.loc[
+        time_dates.eq(day) & review_time["Auditor"].isin(roster),
+        ["Auditor", "Total (en horas)"],
+    ].copy()
+    daily["Total (en horas)"] = pd.to_numeric(
+        daily["Total (en horas)"], errors="raise"
+    )
+    if daily["Total (en horas)"].dropna().map(
+        lambda hours: not math.isfinite(float(hours)) or hours < 0
+    ).any():
+        raise ValueError("El detalle contiene horas inválidas para el día solicitado.")
+
+    totals = daily.groupby("Auditor", observed=True)["Total (en horas)"].sum(min_count=1)
+    rows = []
+    for name in roster:
+        value = totals.get(name)
+        hours = None if pd.isna(value) else float(value)
+        rows.append({"name": name, "hours": hours})
+    rows.sort(
+        key=lambda row: (
+            row["hours"] is None,
+            -(row["hours"] or 0),
+            row["name"].casefold(),
+        )
+    )
+    # A missing day in either source is not evidence of an absence.
+    ready = bool(activity_dates.eq(day).any() and time_dates.eq(day).any())
+    return rows, ready
+
+
+def format_hours(hours: float | None) -> str:
+    if hours is None:
+        return "Sin registro"
+    h, m = divmod(round(hours * 60), 60)
+    return f"{h}h {m:02d}m"
+
+
+def text_block(value: str, **options):
+    return {"type": "TextBlock", "text": value, "wrap": True, **options}
+
+
+def make_payload(rows, report_date: date, dashboard_url=DASHBOARD_URL):
+    """Teams Workflows incoming-webhook Adaptive Card envelope (v1.2)."""
+    body = [
+        text_block("TESSA | Fiscalización", size="Large", weight="Bolder", color="Accent"),
+        text_block("Horas trabajadas por auditor", size="Medium", weight="Bolder"),
+        text_block(
+            f"Actividad del {report_date:%d/%m/%Y} · Tiempo de revisión",
+            isSubtle=True,
+            spacing="Small",
+        ),
+    ]
+    for offset in range(0, len(rows), 3):
+        columns = []
+        for row in rows[offset:offset + 3]:
+            recorded = row["hours"] is not None
+            columns.append({
+                "type": "Column",
+                "width": "stretch",
+                "style": "emphasis",
+                "verticalContentAlignment": "Center",
+                "items": [
+                    text_block("👤", horizontalAlignment="Center", size="Large"),
+                    text_block(row["name"], horizontalAlignment="Center", weight="Bolder"),
+                    text_block(
+                        format_hours(row["hours"]),
+                        horizontalAlignment="Center",
+                        weight="Bolder",
+                        size="Medium",
+                        color="Accent" if recorded else "Default",
+                        isSubtle=not recorded,
+                    ),
+                ],
+            })
+        # Preserve card widths when the final row has fewer than three auditors.
+        columns.extend({"type": "Column", "width": "stretch", "items": []}
+                       for _ in range(3 - len(columns)))
+        body.append({"type": "ColumnSet", "columns": columns, "spacing": "Medium"})
+    card = {
+        "$schema": "http://adaptivecards.io/schemas/adaptive-card.json",
+        "type": "AdaptiveCard",
+        "version": "1.2",
+        "body": body,
+        "actions": [{"type": "Action.OpenUrl", "title": "Consultar Tessa", "url": dashboard_url}],
+    }
+    return {
+        "type": "message",
+        "attachments": [{
+            "contentType": "application/vnd.microsoft.card.adaptive",
+            "contentUrl": None,
+            "content": card,
+        }],
+    }
+
+
+def read_sources(data_dir: Path, max_age_seconds: int = 3 * 3600):
+    """Read the same two processed files used by Tessa, checking for changes."""
+    import pandas as pd
+
+    paths = [data_dir / ACTIVITY_FILE, data_dir / TIME_FILE]
+    before = [path.stat() for path in paths]
+    frames = [pd.read_parquet(path) for path in paths]
+    after = [path.stat() for path in paths]
+    if [(s.st_mtime_ns, s.st_size) for s in before] != [
+        (s.st_mtime_ns, s.st_size) for s in after
+    ]:
+        raise RuntimeError("Los datos cambiaron durante la lectura; repetir el reporte.")
+    fresh = all(0 <= time() - stat.st_mtime <= max_age_seconds for stat in after)
+    return frames[0], frames[1], fresh
+
+
+def write_json(path: Path, data):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp = path.with_suffix(path.suffix + ".tmp")
+    temp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    temp.replace(path)
+
+
+def post_once(webhook_url: str, payload, marker: Path):
+    """Avoid double publication, including after an ambiguous network failure."""
+    import requests
+
+    parsed = urlsplit(webhook_url)
+    if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password:
+        raise ValueError("Configurar una URL HTTPS válida para Workflows, como secreto.")
+
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    attempt = datetime.now(ARGENTINA).isoformat()
+    try:
+        with marker.open("x", encoding="utf-8") as f:
+            json.dump({"status": "attempted", "at": attempt}, f)
+    except FileExistsError:
+        raise RuntimeError(
+            "Ya existe un intento para esta fecha. Revisar Teams antes de reenviar."
+        ) from None
+
+    try:
+        response = requests.post(
+            webhook_url, json=payload, timeout=(10, 30), allow_redirects=False
+        )
+    except requests.RequestException:
+        # Do not expose the URL/token in logs and do not retry unclear outcomes.
+        raise RuntimeError(
+            "No se confirmó la entrega. Revisar Teams antes de reenviar."
+        ) from None
+    if not 200 <= response.status_code < 300:
+        raise RuntimeError(
+            f"Workflows devolvió HTTP {response.status_code}. Revisar el intento."
+        )
+    write_json(marker, {"status": "accepted", "at": attempt, "http": response.status_code})
